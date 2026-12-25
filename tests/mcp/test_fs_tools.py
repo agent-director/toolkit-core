@@ -1,0 +1,465 @@
+import importlib.util
+import os
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from fastmcp import Client
+from fastmcp.exceptions import ToolError
+
+from toolkit_core.mcp import workspace as workspace_module
+from toolkit_core.mcp.server import mcp
+from toolkit_core.mcp.workspace import MAX_BYTES, MAX_DEPTH, close_workspace
+
+SECRET = "outside secret"
+
+# One valid set of arguments per tool, apart from the path.
+CALLS = [
+    ("read_file", {}),
+    ("write_file", {"content": "new"}),
+    ("edit_file", {"old_string": "outside", "new_string": "new"}),
+]
+WRITES = CALLS[1:]
+
+
+@pytest.fixture
+def outside(workspace: Path) -> Path:
+    """A directory next to the workspace, holding a file no tool may reach."""
+    directory = workspace.parent / "outside"
+    directory.mkdir()
+    (directory / "secret.txt").write_text(SECRET)
+    return directory
+
+
+async def call(tool: str, **arguments: str) -> str:
+    async with Client(mcp) as client:
+        return (await client.call_tool(tool, arguments)).data
+
+
+async def refused(tool: str, workspace: Path, match: str, **arguments: str) -> None:
+    """The call fails with the expected reason and names no absolute path."""
+    with pytest.raises(ToolError, match=match) as caught:
+        await call(tool, **arguments)
+    message = str(caught.value)
+    assert "/" not in message
+    assert workspace.parent.name not in message
+
+
+def assert_untouched(outside: Path) -> None:
+    assert [entry.name for entry in outside.iterdir()] == ["secret.txt"]
+    assert (outside / "secret.txt").read_text() == SECRET
+
+
+async def test_read_returns_the_exact_text(workspace: Path) -> None:
+    (workspace / "sub").mkdir()
+    (workspace / "sub" / "a.txt").write_bytes("caf\u00e9\r\nend".encode())
+    assert await call("read_file", path="sub/a.txt") == "caf\u00e9\r\nend"
+
+
+async def test_read_refuses_non_utf8(workspace: Path) -> None:
+    (workspace / "a.bin").write_bytes(b"\xff\xfe")
+    await refused("read_file", workspace, "UTF-8", path="a.bin")
+
+
+async def test_write_creates_and_replaces(workspace: Path) -> None:
+    target = workspace / "a.txt"
+    await call("write_file", path="a.txt", content="one\r\n")
+    assert target.read_bytes() == b"one\r\n"
+    target.chmod(0o750)
+    await call("write_file", path="a.txt", content="two")
+    assert target.read_text() == "two"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o750
+    assert [entry.name for entry in workspace.iterdir()] == ["a.txt"]
+
+
+async def test_write_needs_an_existing_parent(workspace: Path) -> None:
+    await refused("write_file", workspace, "No such file", path="no/a.txt", content="")
+    assert list(workspace.iterdir()) == []
+
+
+async def test_edit_replaces_the_only_match(workspace: Path) -> None:
+    (workspace / "a.txt").write_bytes(b"one\r\ntwo\r\n")
+    await call("edit_file", path="a.txt", old_string="two", new_string="2")
+    assert (workspace / "a.txt").read_bytes() == b"one\r\n2\r\n"
+
+
+@pytest.mark.parametrize(
+    ("text", "old", "match"),
+    [
+        ("abc", "x", "not found"),
+        ("ab ab", "ab", "more than once"),
+        ("aaa", "aa", "more than once"),  # the two matches overlap
+        ("abc", "", "must not be empty"),
+    ],
+)
+async def test_edit_needs_exactly_one_match(
+    workspace: Path, text: str, old: str, match: str
+) -> None:
+    (workspace / "a.txt").write_text(text)
+    await refused(
+        "edit_file", workspace, match, path="a.txt", old_string=old, new_string="z"
+    )
+    assert (workspace / "a.txt").read_text() == text
+
+
+@pytest.mark.parametrize(("tool", "arguments"), CALLS)
+async def test_refuses_bad_paths(
+    workspace: Path, outside: Path, tool: str, arguments: dict[str, str]
+) -> None:
+    (workspace / "sub").mkdir()
+    for path, match in [
+        ("../outside/secret.txt", r"'\.\.'"),
+        ("sub/../../outside/secret.txt", r"'\.\.'"),
+        (str(outside / "secret.txt"), "relative"),
+        (str(workspace / "a.txt"), "relative"),
+        ("a\0.txt", "NUL"),
+        ("", "name a file"),
+        (".", "name a file"),
+        ("sub/", "name a file"),
+        ("sub", "regular file"),
+        ("a" * 5000, "too long"),
+        ("a" * 300, "too long"),
+        ("missing/a.txt", "No such file"),
+    ]:
+        await refused(tool, workspace, match, path=path, **arguments)
+    assert_untouched(outside)
+
+
+@pytest.mark.parametrize(("tool", "arguments"), CALLS)
+async def test_refuses_links_that_lead_outside(
+    workspace: Path, outside: Path, tool: str, arguments: dict[str, str]
+) -> None:
+    (workspace / "final").symlink_to(outside / "secret.txt")
+    (workspace / "final-relative").symlink_to("../outside/secret.txt")
+    (workspace / "middle").symlink_to(outside)
+    (workspace / "middle-relative").symlink_to("../outside")
+    (workspace / "chain").symlink_to("middle")
+    (workspace / "prefix").symlink_to(f"{workspace}/../outside")
+    (workspace / "dangling").symlink_to(outside / "new.txt")
+    for path in [
+        "final",
+        "final-relative",
+        "middle/secret.txt",
+        "middle-relative/secret.txt",
+        "chain/secret.txt",
+        "prefix/secret.txt",
+        "dangling",
+    ]:
+        await refused(tool, workspace, "outside the workspace", path=path, **arguments)
+    assert_untouched(outside)
+
+
+async def test_follows_links_that_stay_inside(workspace: Path) -> None:
+    (workspace / "real").mkdir()
+    (workspace / "real" / "a.txt").write_text("one")
+    (workspace / "relative").symlink_to("real/../real")
+    (workspace / "absolute").symlink_to(workspace / "real" / "a.txt")
+    assert await call("read_file", path="relative/a.txt") == "one"
+    await call("write_file", path="absolute", content="two")
+    assert (workspace / "absolute").is_symlink()
+    assert (workspace / "real" / "a.txt").read_text() == "two"
+
+
+async def test_refuses_link_loops_and_deep_paths(workspace: Path) -> None:
+    (workspace / "loop").symlink_to("loop")
+    await refused("read_file", workspace, "too many symbolic links", path="loop")
+    deep = workspace.joinpath(*["d"] * (MAX_DEPTH + 1))
+    deep.mkdir(parents=True)
+    path = "d/" * (MAX_DEPTH + 1) + "a.txt"
+    await refused("read_file", workspace, "too deep", path=path)
+
+
+@pytest.mark.parametrize(("tool", "arguments"), CALLS)
+@pytest.mark.parametrize("swapped", ["sub", "secret.txt"])
+async def test_link_swapped_in_during_the_call_cannot_escape(
+    workspace: Path,
+    outside: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool: str,
+    arguments: dict[str, str],
+    swapped: str,
+) -> None:
+    """Swap a component for a link right after the tool saw that it is not one."""
+    sub = workspace / "sub"
+    sub.mkdir()
+    (sub / "secret.txt").write_text("outside but inside")
+    real_readlink = os.readlink
+    swaps = []
+
+    def readlink(path: str, *, dir_fd: int | None = None) -> str:
+        try:
+            return real_readlink(path, dir_fd=dir_fd)
+        except OSError:
+            if path == swapped and not swaps:
+                swaps.append(path)
+                victim = sub if swapped == "sub" else sub / swapped
+                victim.rename(workspace / "moved")
+                victim.symlink_to(outside if swapped == "sub" else outside / swapped)
+            raise
+
+    monkeypatch.setattr(os, "readlink", readlink)
+    with pytest.raises(ToolError):
+        await call(tool, path="sub/secret.txt", **arguments)
+    assert swaps
+    assert_untouched(outside)
+
+
+@pytest.mark.parametrize(("tool", "arguments"), CALLS)
+@pytest.mark.parametrize("kind", ["link", "hardlink", "fifo"])
+async def test_file_swapped_right_before_the_open_cannot_escape(
+    workspace: Path,
+    outside: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool: str,
+    arguments: dict[str, str],
+    kind: str,
+) -> None:
+    if tool == "read_file" and kind == "hardlink":
+        pytest.skip("reading a hard link is allowed")
+    target = workspace / "a.txt"
+    target.write_text("outside but inside")
+    real_open = os.open
+    swaps = []
+
+    def swapping_open(path: str, flags: int, *args: int, **kwargs: int) -> int:
+        if path == "a.txt" and not swaps:
+            swaps.append(path)
+            target.unlink()
+            if kind == "link":
+                target.symlink_to(outside / "secret.txt")
+            elif kind == "hardlink":
+                target.hardlink_to(outside / "secret.txt")
+            else:
+                os.mkfifo(target)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", swapping_open)
+    with pytest.raises(ToolError):
+        await call(tool, path="a.txt", **arguments)
+    assert swaps
+    assert_untouched(outside)
+
+
+async def test_edit_refuses_a_file_replaced_during_the_call(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = workspace / "a.txt"
+    target.write_text("one")
+    real_fchmod = os.fchmod
+
+    def fchmod(fd: int, mode: int) -> None:
+        real_fchmod(fd, mode)
+        (workspace / "b.txt").write_text("concurrent")
+        (workspace / "b.txt").rename(target)
+
+    monkeypatch.setattr(os, "fchmod", fchmod)
+    await refused(
+        "edit_file",
+        workspace,
+        "changed",
+        path="a.txt",
+        old_string="one",
+        new_string="two",
+    )
+    assert target.read_text() == "concurrent"
+    assert [entry.name for entry in workspace.iterdir()] == ["a.txt"]
+
+
+async def test_root_may_be_a_link(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    link = workspace.parent / "link"
+    link.symlink_to(workspace)
+    monkeypatch.setenv("TOOLKIT_WORKSPACE_ROOT", str(link))
+    await call("write_file", path="a.txt", content="one")
+    (workspace / "absolute").symlink_to(workspace / "a.txt")
+    assert await call("read_file", path="absolute") == "one"
+
+
+async def test_root_ancestor_swapped_for_a_link_is_refused(
+    workspace: Path, outside: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Swap a parent of the root for a link right after the root was resolved."""
+    parent = workspace / "parent"
+    (parent / "root").mkdir(parents=True)
+    (outside / "root").mkdir()
+    (outside / "root" / "a.txt").write_text(SECRET)
+    monkeypatch.setenv("TOOLKIT_WORKSPACE_ROOT", str(parent / "root"))
+    real_realpath = os.path.realpath
+    swaps = []
+
+    def realpath(path: str) -> str:
+        resolved = real_realpath(path)
+        if path == str(parent / "root") and not swaps:
+            swaps.append(path)
+            parent.rename(workspace / "moved")
+            parent.symlink_to(outside)
+        return resolved
+
+    monkeypatch.setattr(os.path, "realpath", realpath)
+    await refused("read_file", workspace, "cannot be opened", path="a.txt")
+    assert swaps
+
+
+async def test_root_ancestors_need_only_search_permission(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parent = workspace / "parent"
+    (parent / "root").mkdir(parents=True)
+    (parent / "root" / "a.txt").write_text("one")
+    monkeypatch.setenv("TOOLKIT_WORKSPACE_ROOT", str(parent / "root"))
+    parent.chmod(0o111)
+    try:
+        assert await call("read_file", path="a.txt") == "one"
+    finally:
+        parent.chmod(0o755)
+
+
+@pytest.mark.skipif(not hasattr(os, "O_PATH"), reason="the test above covers this")
+@pytest.mark.skipif(os.geteuid() == 0, reason="root may read any directory")
+def test_root_ancestors_are_opened_with_o_search_without_o_path(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Load the module as on macOS, with O_PATH standing in for O_SEARCH."""
+    monkeypatch.setattr(os, "O_SEARCH", os.O_PATH, raising=False)
+    monkeypatch.delattr(os, "O_PATH")
+    spec = importlib.util.spec_from_file_location("macos", workspace_module.__file__)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    parent = workspace / "parent"
+    (parent / "root").mkdir(parents=True)
+    (parent / "root" / "a.txt").write_text("one")
+    monkeypatch.setenv("TOOLKIT_WORKSPACE_ROOT", str(parent / "root"))
+    parent.chmod(0o111)
+    try:
+        assert module.read("a.txt") == "one"
+    finally:
+        parent.chmod(0o755)
+        module.close_workspace()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root may write any file")
+@pytest.mark.parametrize(("tool", "arguments"), WRITES)
+async def test_writes_refuse_read_only_files(
+    workspace: Path, tool: str, arguments: dict[str, str]
+) -> None:
+    """The rename alone would replace them: it only needs a writable directory."""
+    target = workspace / "a.txt"
+    target.write_text("outside")
+    target.chmod(0o444)
+    await refused(tool, workspace, "Permission denied", path="a.txt", **arguments)
+    assert target.read_text() == "outside"
+
+
+@pytest.mark.parametrize(("tool", "arguments"), WRITES)
+async def test_writes_refuse_hardlinks(
+    workspace: Path, outside: Path, tool: str, arguments: dict[str, str]
+) -> None:
+    (workspace / "hard").hardlink_to(outside / "secret.txt")
+    await refused(tool, workspace, "hard link", path="hard", **arguments)
+    assert_untouched(outside)
+
+
+@pytest.mark.parametrize(("tool", "arguments"), CALLS)
+async def test_refuses_fifos(
+    workspace: Path, tool: str, arguments: dict[str, str]
+) -> None:
+    os.mkfifo(workspace / "fifo")
+    await refused(tool, workspace, "regular file", path="fifo", **arguments)
+
+
+async def test_size_limits(workspace: Path) -> None:
+    target = workspace / "a.txt"
+    full = "x" * (MAX_BYTES - 1) + "y"
+    await call("write_file", path="a.txt", content=full)
+    assert await call("read_file", path="a.txt") == full
+
+    # Counted in bytes, not characters.
+    for content in [full + "x", "\u00e9" * (MAX_BYTES // 2 + 1)]:
+        await refused(
+            "write_file", workspace, "too large", path="a.txt", content=content
+        )
+    for old, new in [("y", "yy"), ("y", full + "x"), (full + "x", "y")]:
+        await refused(
+            "edit_file",
+            workspace,
+            "too large",
+            path="a.txt",
+            old_string=old,
+            new_string=new,
+        )
+    assert target.read_text() == full
+
+    with target.open("a") as file:
+        file.write("x")
+    await refused("read_file", workspace, "too large", path="a.txt")
+    await refused(
+        "edit_file",
+        workspace,
+        "too large",
+        path="a.txt",
+        old_string="y",
+        new_string="",
+    )
+
+
+@pytest.mark.parametrize(
+    ("arguments", "match"),
+    [
+        ({"path": "/workspace/a.txt"}, "content: Missing required argument"),
+        ({"path": ["/workspace/a.txt"], "content": ""}, "path: .*valid string"),
+        (
+            {"path": "a.txt", "content": "", "/workspace/a.txt": "/workspace"},
+            "Unexpected keyword argument",
+        ),
+    ],
+)
+async def test_invalid_arguments_are_not_repeated_in_the_error(
+    workspace: Path, arguments: dict[str, object], match: str
+) -> None:
+    async with Client(mcp) as client:
+        with pytest.raises(ToolError, match=match) as caught:
+            await client.call_tool("write_file", arguments)
+    assert "/" not in str(caught.value)
+    assert list(workspace.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("root", "match"),
+    [
+        ("/", "filesystem root"),
+        ("//", "filesystem root"),
+        ("/usr/..", "filesystem root"),
+        ("relative", "absolute"),
+        ("/nonexistent-toolkit-root", "cannot be opened"),
+    ],
+)
+def test_bad_root_is_refused_at_startup(root: str, match: str) -> None:
+    command = Path(sys.executable).parent / "toolkit-mcp-server"
+    result = subprocess.run(
+        [str(command)],
+        env={**os.environ, "TOOLKIT_WORKSPACE_ROOT": root},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert result.stdout == ""
+    assert match in result.stderr
+    assert "/" not in result.stderr
+
+
+async def test_bad_root_is_refused_on_first_use(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for root in ["/", str(workspace / "missing")]:
+        monkeypatch.setenv("TOOLKIT_WORKSPACE_ROOT", root)
+        close_workspace()
+        await refused("read_file", workspace, "TOOLKIT_WORKSPACE_ROOT", path="a.txt")
