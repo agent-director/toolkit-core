@@ -1,3 +1,4 @@
+import asyncio
 import importlib.util
 import os
 import stat
@@ -11,7 +12,13 @@ from fastmcp.exceptions import ToolError
 
 from toolkit_core.mcp import workspace as workspace_module
 from toolkit_core.mcp.server import mcp
-from toolkit_core.mcp.workspace import MAX_BYTES, MAX_DEPTH, close_workspace
+from toolkit_core.mcp.workspace import (
+    MAX_BYTES,
+    MAX_DEPTH,
+    MAX_LINKS,
+    MAX_PATH,
+    close_workspace,
+)
 
 SECRET = "outside secret"
 
@@ -65,8 +72,9 @@ async def test_read_refuses_non_utf8(workspace: Path) -> None:
 
 async def test_write_creates_and_replaces(workspace: Path) -> None:
     target = workspace / "a.txt"
-    await call("write_file", path="a.txt", content="one\r\n")
-    assert target.read_bytes() == b"one\r\n"
+    reply = await call("write_file", path="a.txt", content="\u00e9\r\n")
+    assert reply == "Wrote 4 bytes."
+    assert target.read_bytes() == "\u00e9\r\n".encode()
     target.chmod(0o750)
     await call("write_file", path="a.txt", content="two")
     assert target.read_text() == "two"
@@ -80,9 +88,38 @@ async def test_write_needs_an_existing_parent(workspace: Path) -> None:
 
 
 async def test_edit_replaces_the_only_match(workspace: Path) -> None:
-    (workspace / "a.txt").write_bytes(b"one\r\ntwo\r\n")
-    await call("edit_file", path="a.txt", old_string="two", new_string="2")
-    assert (workspace / "a.txt").read_bytes() == b"one\r\n2\r\n"
+    target = workspace / "a.txt"
+    target.write_bytes(b"one\r\ntwo\r\n")
+    target.chmod(0o750)
+    reply = await call("edit_file", path="a.txt", old_string="two", new_string="2")
+    assert reply == "Edited the file; it now has 8 bytes."
+    assert target.read_bytes() == b"one\r\n2\r\n"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o750
+
+
+async def test_new_files_are_not_writable_by_others(workspace: Path) -> None:
+    umask = os.umask(0)
+    try:
+        await call("write_file", path="a.txt", content="")
+    finally:
+        os.umask(umask)
+    assert stat.S_IMODE((workspace / "a.txt").stat().st_mode) == 0o644
+
+
+async def test_concurrent_edits_are_all_kept(workspace: Path) -> None:
+    words = [f"<{number}>" for number in range(20)]
+    (workspace / "a.txt").write_text("".join(words))
+    async with Client(mcp) as client:
+        await asyncio.gather(
+            *(
+                client.call_tool(
+                    "edit_file",
+                    {"path": "a.txt", "old_string": word, "new_string": "x"},
+                )
+                for word in words
+            )
+        )
+    assert (workspace / "a.txt").read_text() == "x" * len(words)
 
 
 @pytest.mark.parametrize(
@@ -119,8 +156,9 @@ async def test_refuses_bad_paths(
         (".", "name a file"),
         ("sub/", "name a file"),
         ("sub", "regular file"),
-        ("a" * 5000, "too long"),
-        ("a" * 300, "too long"),
+        ("a/" * (MAX_PATH // 2) + "a", "^path is too long"),
+        ("a" * 300, "File name too long"),
+        ("\ud800", "^path is not valid Unicode"),
         ("missing/a.txt", "No such file"),
     ]:
         await refused(tool, workspace, match, path=path, **arguments)
@@ -138,6 +176,8 @@ async def test_refuses_links_that_lead_outside(
     (workspace / "chain").symlink_to("middle")
     (workspace / "prefix").symlink_to(f"{workspace}/../outside")
     (workspace / "dangling").symlink_to(outside / "new.txt")
+    # A neighbour whose name starts with the path of the workspace.
+    (workspace / "neighbour").symlink_to(f"{workspace}-neighbour/a.txt")
     for path in [
         "final",
         "final-relative",
@@ -146,6 +186,7 @@ async def test_refuses_links_that_lead_outside(
         "chain/secret.txt",
         "prefix/secret.txt",
         "dangling",
+        "neighbour",
     ]:
         await refused(tool, workspace, "outside the workspace", path=path, **arguments)
     assert_untouched(outside)
@@ -160,11 +201,35 @@ async def test_follows_links_that_stay_inside(workspace: Path) -> None:
     await call("write_file", path="absolute", content="two")
     assert (workspace / "absolute").is_symlink()
     assert (workspace / "real" / "a.txt").read_text() == "two"
+    # Absolute links start again from the root, also below a directory.
+    (workspace / "real" / "nested").symlink_to(workspace / "real" / "a.txt")
+    (workspace / "real" / "root").symlink_to(workspace)
+    assert await call("read_file", path="real/nested") == "two"
+    assert await call("read_file", path="real/root/real/a.txt") == "two"
+
+
+@pytest.mark.parametrize(("tool", "arguments"), CALLS)
+async def test_refuses_links_to_directories(
+    workspace: Path, tool: str, arguments: dict[str, str]
+) -> None:
+    (workspace / "sub").mkdir()
+    for name, target in [("slash", "sub/"), ("dot", "."), ("up", "sub/..")]:
+        (workspace / name).symlink_to(target)
+        await refused(
+            tool, workspace, "^path is not a regular file", path=name, **arguments
+        )
 
 
 async def test_refuses_link_loops_and_deep_paths(workspace: Path) -> None:
     (workspace / "loop").symlink_to("loop")
     await refused("read_file", workspace, "too many symbolic links", path="loop")
+    (workspace / "0").write_text("end")
+    for number in range(MAX_LINKS + 1):
+        (workspace / str(number + 1)).symlink_to(str(number))
+    assert await call("read_file", path=str(MAX_LINKS)) == "end"
+    await refused(
+        "read_file", workspace, "too many symbolic links", path=str(MAX_LINKS + 1)
+    )
     deep = workspace.joinpath(*["d"] * (MAX_DEPTH + 1))
     deep.mkdir(parents=True)
     path = "d/" * (MAX_DEPTH + 1) + "a.txt"
@@ -265,6 +330,73 @@ async def test_edit_refuses_a_file_replaced_during_the_call(
     )
     assert target.read_text() == "concurrent"
     assert [entry.name for entry in workspace.iterdir()] == ["a.txt"]
+
+
+async def test_edit_refuses_a_file_changed_in_place_during_the_call(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = workspace / "a.txt"
+    target.write_text("one")
+    real_fchmod = os.fchmod
+
+    def fchmod(fd: int, mode: int) -> None:
+        real_fchmod(fd, mode)
+        with target.open("a") as file:
+            file.write(" more")
+        # The temporary file is gone too; the reason given must not change.
+        for entry in workspace.glob(".toolkit-*"):
+            entry.unlink()
+
+    monkeypatch.setattr(os, "fchmod", fchmod)
+    await refused(
+        "edit_file",
+        workspace,
+        "changed",
+        path="a.txt",
+        old_string="one",
+        new_string="two",
+    )
+    assert target.read_text() == "one more"
+
+
+@pytest.mark.parametrize(("tool", "arguments"), WRITES)
+async def test_hard_link_made_during_the_call_keeps_the_old_text(
+    workspace: Path,
+    outside: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool: str,
+    arguments: dict[str, str],
+) -> None:
+    target = workspace / "a.txt"
+    target.write_text("outside")
+    real_fchmod = os.fchmod
+
+    def fchmod(fd: int, mode: int) -> None:
+        real_fchmod(fd, mode)
+        (outside / "late").hardlink_to(target)
+
+    monkeypatch.setattr(os, "fchmod", fchmod)
+    await call(tool, path="a.txt", **arguments)
+    assert target.read_text() == "new"
+    assert (outside / "late").read_text() == "outside"
+
+
+@pytest.mark.parametrize(("tool", "arguments"), CALLS)
+def test_calls_leave_no_descriptor_open(
+    workspace: Path, tool: str, arguments: dict[str, str]
+) -> None:
+    function = getattr(workspace_module, tool.removesuffix("_file"))
+    (workspace / "sub").mkdir()
+    (workspace / "sub" / "a.txt").write_text("outside")
+    (workspace / "back").symlink_to("sub/..")
+    os.mkfifo(workspace / "sub" / "fifo")
+    workspace_module.open_workspace()
+    before = len(os.listdir("/dev/fd"))
+    function("back/sub/a.txt", **arguments)
+    for path in ["sub/missing/a.txt", "sub/fifo"]:
+        with pytest.raises(ToolError):
+            function(path, **arguments)
+    assert len(os.listdir("/dev/fd")) == before
 
 
 async def test_root_may_be_a_link(
@@ -406,6 +538,27 @@ async def test_size_limits(workspace: Path) -> None:
         old_string="y",
         new_string="",
     )
+
+
+async def test_refuses_text_that_is_not_unicode(workspace: Path) -> None:
+    (workspace / "a.txt").write_text("one")
+    for tool, arguments in [
+        ("write_file", {"content": "\ud800"}),
+        ("edit_file", {"old_string": "\ud800", "new_string": ""}),
+        ("edit_file", {"old_string": "one", "new_string": "\ud800"}),
+    ]:
+        await refused(tool, workspace, "not valid Unicode", path="a.txt", **arguments)
+    assert (workspace / "a.txt").read_text() == "one"
+
+
+async def test_unexpected_errors_are_masked(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(path: str) -> str:
+        raise RuntimeError(f"{workspace}/{path}")
+
+    monkeypatch.setattr(workspace_module, "read", fail)
+    await refused("read_file", workspace, "read_file", path="a.txt")
 
 
 @pytest.mark.parametrize(

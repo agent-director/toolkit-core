@@ -33,7 +33,11 @@ dev = [
 # `copier update`; keep your changes in this block so the two never collide.
 # `uv add --group toolkit <package>` edits it for you.
 # ---------------------------------------------------------------------------
-toolkit = []
+toolkit = [
+    # Both come with fastmcp, whose exact pin decides their versions.
+    "mcp-types",
+    "pydantic",
+]
 
 [tool.uv]
 package = true

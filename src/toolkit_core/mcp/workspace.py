@@ -18,13 +18,13 @@ out, but a workspace that is its own mount does, because renames cannot leave it
 Errors are raised as `ToolError` and never contain a path.
 """
 
+import contextlib
 import errno
 import os
 import secrets
 import stat
 import threading
 from collections.abc import Iterator
-from contextlib import contextmanager
 from typing import NamedTuple
 
 from fastmcp.exceptions import ToolError
@@ -143,11 +143,11 @@ def edit(path: str, old_string: str, new_string: str) -> int:
         if len(data) - len(old) + len(new) > MAX_BYTES:
             raise _too_large("the edited file")
         data = data[:start] + new + data[start + len(old) :]
-        _replace(directory, name, data, existing, unchanged=True)
+        _replace(directory, name, data, existing, require_unchanged=True)
     return len(data)
 
 
-@contextmanager
+@contextlib.contextmanager
 def _call() -> Iterator[None]:
     """Run one call at a time and drop the paths that system errors carry."""
     with _lock:
@@ -158,7 +158,7 @@ def _call() -> Iterator[None]:
             raise ToolError(f"The file operation failed: {reason}") from None
 
 
-@contextmanager
+@contextlib.contextmanager
 def _parent(path: str) -> Iterator[tuple[int, str]]:
     """Yield a descriptor of the directory that holds `path`, and the final name.
 
@@ -269,17 +269,18 @@ def _replace(
     data: bytes,
     existing: os.stat_result | None,
     *,
-    unchanged: bool = False,
+    require_unchanged: bool = False,
 ) -> None:
     """Put a new file with `data` in place of `name`, keeping the permission bits.
 
-    With `unchanged`, refuse when `name` is no longer the file `existing` describes.
+    With `require_unchanged`, refuse when `name` is no longer the file that
+    `existing` describes.
     """
     temporary = f".toolkit-{secrets.token_hex(16)}.tmp"
     fd = os.open(
         temporary,
         os.O_WRONLY | os.O_CREAT | os.O_EXCL | _FILE,
-        0o666 if existing is None else 0o600,
+        0o644 if existing is None else 0o600,
         dir_fd=directory,
     )
     try:
@@ -287,13 +288,15 @@ def _replace(
             file.write(data)
             if existing is not None:
                 os.fchmod(fd, existing.st_mode & 0o777)
-        if unchanged and existing is not None:
+        if require_unchanged and existing is not None:
             current = os.stat(name, dir_fd=directory, follow_symlinks=False)
             if _version(current) != _version(existing):
                 raise ToolError("the file changed during the edit; read it again")
         os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
     except BaseException:
-        os.unlink(temporary, dir_fd=directory)
+        # The first error is the one to report, also when this fails.
+        with contextlib.suppress(OSError):
+            os.unlink(temporary, dir_fd=directory)
         raise
 
 

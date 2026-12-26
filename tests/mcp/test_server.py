@@ -61,9 +61,12 @@ def test_stdout_carries_only_protocol_messages(tmp_path: Path) -> None:
     root = tmp_path / "workspace"
     root.mkdir()
     (root / "a.txt").write_text("ping")
+    # The tools can create this file. If it were read, the server would not start.
+    (root / ".env").write_text("FASTMCP_LOG_LEVEL=invalid\n")
     with stderr_path.open("w") as stderr:
         server = subprocess.Popen(  # noqa: S603
             [str(command)],
+            cwd=root,
             env={**os.environ, "TOOLKIT_WORKSPACE_ROOT": str(root)},
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
