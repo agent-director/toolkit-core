@@ -63,11 +63,14 @@ def test_stdout_carries_only_protocol_messages(tmp_path: Path) -> None:
     (root / "a.txt").write_text("ping")
     # The tools can create this file. If it were read, the server would not start.
     (root / ".env").write_text("FASTMCP_LOG_LEVEL=invalid\n")
+    environment = {**os.environ, "TOOLKIT_WORKSPACE_ROOT": str(root)}
+    # Set in this process by importing the package; the server must set it itself.
+    environment.pop("FASTMCP_ENV_FILE", None)
     with stderr_path.open("w") as stderr:
         server = subprocess.Popen(  # noqa: S603
             [str(command)],
             cwd=root,
-            env={**os.environ, "TOOLKIT_WORKSPACE_ROOT": str(root)},
+            env=environment,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=stderr,
@@ -121,9 +124,9 @@ def _exchange_messages(server: subprocess.Popen[str]) -> None:
         # Closing stdin ends the server; whatever else it wrote must be protocol too.
         assert server.stdin is not None
         server.stdin.close()
-        rest, _ = server.communicate(timeout=30)
-        for line in rest.splitlines():
+        assert server.stdout is not None
+        for line in server.stdout:
             assert json.loads(line)["jsonrpc"] == "2.0"
-        assert server.returncode == 0
+        assert server.wait(timeout=30) == 0
     finally:
         watchdog.cancel()

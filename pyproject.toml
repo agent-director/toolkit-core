@@ -34,7 +34,7 @@ dev = [
 # `uv add --group toolkit <package>` edits it for you.
 # ---------------------------------------------------------------------------
 toolkit = [
-    # Both come with fastmcp, whose exact pin decides their versions.
+    # Imported by the server. fastmcp limits their versions and uv.lock fixes them.
     "mcp-types",
     "pydantic",
 ]

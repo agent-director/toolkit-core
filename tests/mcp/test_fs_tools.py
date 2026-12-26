@@ -612,7 +612,8 @@ def test_bad_root_is_refused_at_startup(root: str, match: str) -> None:
 async def test_bad_root_is_refused_on_first_use(
     workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    for root in ["/", str(workspace / "missing")]:
+    (workspace / "file").write_text("")
+    for root in ["/", str(workspace / "missing"), str(workspace / "file")]:
         monkeypatch.setenv("TOOLKIT_WORKSPACE_ROOT", root)
         close_workspace()
         await refused("read_file", workspace, "TOOLKIT_WORKSPACE_ROOT", path="a.txt")
