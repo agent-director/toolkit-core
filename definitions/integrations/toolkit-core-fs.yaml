@@ -1,0 +1,9 @@
+# yaml-language-server: $schema=https://agent-director.github.io/platform/schemas/v1/integration.json
+schema_version: 1
+slug: toolkit-core-fs
+name: Toolkit Core filesystem
+description: Reads, writes and edits files in the sandbox workspace.
+kind: sandbox_mcp
+transport:
+  kind: stdio
+  command: ["toolkit-mcp-server"]
