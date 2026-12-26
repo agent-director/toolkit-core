@@ -1,0 +1,54 @@
+[project]
+name = "toolkit-core"
+version = "0.1.0"
+description = "Agent Director toolkit"
+readme = "README.md"
+requires-python = ">=3.14,<3.15"
+dependencies = [
+    "fastmcp==4.2.7",
+]
+
+[project.scripts]
+toolkit-mcp-server = "toolkit_core.mcp.server:main"
+
+[build-system]
+requires = ["uv_build==0.13.10"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "toolkit_core"
+module-root = "src"
+
+[dependency-groups]
+dev = [
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "check-jsonschema==0.40.0",
+]
+
+# ---------------------------------------------------------------------------
+# Your runtime dependencies go in the group below, one requirement per line.
+# The images install this group together with the dependencies above, and
+# leave out `dev`. The lines above belong to the template and are updated by
+# `copier update`; keep your changes in this block so the two never collide.
+# `uv add --group toolkit <package>` edits it for you.
+# ---------------------------------------------------------------------------
+toolkit = [
+    # Imported by the server. fastmcp limits their versions and uv.lock fixes them.
+    "mcp-types",
+    "pydantic",
+]
+
+[tool.uv]
+package = true
+default-groups = ["dev", "toolkit"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = []
+cache_dir = ".cache/pytest"
+asyncio_mode = "auto"
+# The tests share one Temporal test environment for the whole session, so
+# fixtures and tests run on the same session-scoped event loop.
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
