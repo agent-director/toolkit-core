@@ -1,5 +1,5 @@
 import asyncio
-import contextlib
+import errno
 import fcntl
 import importlib.util
 import os
@@ -181,7 +181,7 @@ def test_processes_do_not_lose_each_others_changes(
                     assert second.stdout is not None
                     assert second.stdout.readline() == "started\n"
                     # Time to finish, which it must not do before the first one has.
-                    with contextlib.suppress(subprocess.TimeoutExpired):
+                    with pytest.raises(subprocess.TimeoutExpired):
                         second.wait(timeout=1)
                     _, errors = first.communicate("\n", timeout=30)
                     assert first.returncode == 0, errors
@@ -195,6 +195,26 @@ def test_processes_do_not_lose_each_others_changes(
     assert [entry.name for entry in sub.iterdir()] == ["a.txt"]
 
 
+async def test_killed_process_releases_the_directory_lock(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(workspace_module, "LOCK_SECONDS", 0.5)
+    sub = workspace / "sub"
+    sub.mkdir()
+    target = sub / "a.txt"
+    target.write_text("one two")
+    with start_process(workspace, PAUSED_EDIT) as first:
+        try:
+            assert first.stdout is not None
+            assert first.stdout.readline() == "paused\n"
+            first.kill()
+            first.wait(timeout=30)
+        finally:
+            first.kill()
+    await call("edit_file", path="sub/a.txt", old_string="two", new_string="2")
+    assert target.read_text() == "one 2"
+
+
 @pytest.mark.parametrize(("tool", "arguments"), WRITES)
 async def test_writes_do_not_wait_forever_for_another_process(
     workspace: Path,
@@ -202,7 +222,7 @@ async def test_writes_do_not_wait_forever_for_another_process(
     tool: str,
     arguments: dict[str, str],
 ) -> None:
-    monkeypatch.setattr(workspace_module, "LOCK_SECONDS", 0.05, raising=False)
+    monkeypatch.setattr(workspace_module, "LOCK_SECONDS", 0.05)
     target = workspace / "a.txt"
     target.write_text("outside")
     fd = os.open(workspace, os.O_RDONLY)
@@ -214,6 +234,25 @@ async def test_writes_do_not_wait_forever_for_another_process(
         os.close(fd)
     await call(tool, path="a.txt", **arguments)
     assert target.read_text() == "new"
+    assert [entry.name for entry in workspace.iterdir()] == ["a.txt"]
+
+
+@pytest.mark.parametrize(("tool", "arguments"), WRITES)
+async def test_writes_fail_cleanly_when_flock_is_unsupported(
+    workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool: str,
+    arguments: dict[str, str],
+) -> None:
+    target = workspace / "a.txt"
+    target.write_text("outside")
+
+    def unsupported(_fd: int, _operation: int) -> None:
+        raise OSError(errno.EOPNOTSUPP, os.strerror(errno.EOPNOTSUPP))
+
+    monkeypatch.setattr(fcntl, "flock", unsupported)
+    await refused(tool, workspace, "not supported", path="a.txt", **arguments)
+    assert target.read_text() == "outside"
     assert [entry.name for entry in workspace.iterdir()] == ["a.txt"]
 
 
@@ -494,7 +533,10 @@ async def test_hard_link_made_during_the_call_keeps_the_old_text(
 
 @pytest.mark.parametrize(("tool", "arguments"), CALLS)
 def test_calls_leave_no_descriptor_open(
-    workspace: Path, tool: str, arguments: dict[str, str]
+    workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool: str,
+    arguments: dict[str, str],
 ) -> None:
     function = getattr(workspace_module, tool.removesuffix("_file"))
     (workspace / "sub").mkdir()
@@ -507,6 +549,15 @@ def test_calls_leave_no_descriptor_open(
     for path in ["sub/missing/a.txt", "sub/fifo"]:
         with pytest.raises(ToolError):
             function(path, **arguments)
+    if tool != "read_file":
+        monkeypatch.setattr(workspace_module, "LOCK_SECONDS", 0.01)
+        lock_fd = os.open(workspace / "sub", os.O_RDONLY)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            with pytest.raises(ToolError, match="busy"):
+                function("sub/a.txt", **arguments)
+        finally:
+            os.close(lock_fd)
     assert len(os.listdir("/dev/fd")) == before
 
 
