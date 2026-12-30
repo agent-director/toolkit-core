@@ -26,6 +26,7 @@ The MCP server gives an agent three tools for the files in its workspace:
 - Only regular files are opened, not directories, FIFOs, sockets or devices.
 - Files with more than one hard link are not written to, because another name may be outside the workspace. They can be read, so do not hard-link private files into the workspace.
 - A write replaces the file in one step and keeps its read, write and execute bits. The file then belongs to the user the server runs as, and other metadata, such as access control lists, is lost. A new file gets mode 0644, less what the umask removes.
+- Server processes that share a workspace take turns changing files in the same directory, so no edit is lost. They lock the directory with `flock`, which adds no files; the filesystem must support it. A call fails when it cannot get the lock within 10 seconds. Programs that do not take this lock can still change a file at the same moment.
 - Error messages contain no absolute paths.
 
 **Size limits.** A file may be at most 1 MiB (1,048,576 bytes) when it is read, and before and after an edit. `content`, `old_string` and `new_string` may each be at most 1 MiB as UTF-8. A `path` may have at most 4,096 characters, 64 directory levels and 40 symbolic links.

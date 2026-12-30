@@ -20,10 +20,12 @@ Errors are raised as `ToolError` and never contain a path.
 
 import contextlib
 import errno
+import fcntl
 import os
 import secrets
 import stat
 import threading
+import time
 from collections.abc import Iterator
 from typing import NamedTuple
 
@@ -36,6 +38,7 @@ MAX_BYTES = 1024 * 1024  # of a file, before and after a call, and of each text 
 MAX_PATH = 4096  # characters
 MAX_DEPTH = 64  # directories below the root; each holds a descriptor during a call
 MAX_LINKS = 40  # symbolic links followed in one path, as in Linux
+LOCK_SECONDS = 10.0  # to wait for another process that is changing the same directory
 
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 # For the directories above the root, which may be searchable but not readable. Linux
@@ -51,8 +54,8 @@ class _Workspace(NamedTuple):
     path: str  # resolved; only used to recognise absolute links back into the root
 
 
-# One call at a time: concurrent edits of one file cannot lose an update, and the
-# descriptors and memory in use are those of a single call.
+# One call at a time in this process: the descriptors and memory in use are those of a
+# single call. `_exclusive` keeps the changes of other server processes apart.
 _lock = threading.Lock()
 _workspace: _Workspace | None = None
 
@@ -110,7 +113,7 @@ def read(path: str) -> str:
 def write(path: str, content: str) -> int:
     """Create or replace a file and return its size in bytes."""
     data = _encode(content, "content")
-    with _call(), _parent(path) as (directory, name):
+    with _call(), _parent(path) as (directory, name), _exclusive(directory):
         try:
             # For writing, although only its status is used: the rename below would
             # replace a read-only file as well.
@@ -131,7 +134,7 @@ def edit(path: str, old_string: str, new_string: str) -> int:
     new = _encode(new_string, "new_string")
     if not old:
         raise ToolError("old_string must not be empty")
-    with _call(), _parent(path) as (directory, name):
+    with _call(), _parent(path) as (directory, name), _exclusive(directory):
         data, existing = _read(directory, name, os.O_RDWR)
         _refuse_hard_link(existing)
         start = data.find(old)
@@ -188,6 +191,34 @@ def _parent(path: str) -> Iterator[tuple[int, str]]:
     finally:
         for fd in opened:
             os.close(fd)
+
+
+@contextlib.contextmanager
+def _exclusive(directory: int) -> Iterator[None]:
+    """Keep other server processes from changing files in a directory.
+
+    The lock is on the directory itself: a file's own inode is replaced by every
+    change, and a lock file would show up in the workspace. The kernel drops the lock
+    with the descriptor, also when the process is killed.
+    """
+    # Opened again, because the root's descriptor stays open between calls.
+    fd = os.open(".", _DIRECTORY, dir_fd=directory)
+    try:
+        deadline = time.monotonic() + LOCK_SECONDS
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                # Any process that can read the directory can hold the lock.
+                if time.monotonic() >= deadline:
+                    raise ToolError(
+                        "the directory is busy: another process has locked it; try again"
+                    ) from None
+                time.sleep(0.01)
+        yield
+    finally:
+        os.close(fd)
 
 
 def _walk(root: _Workspace, opened: list[int], parts: list[str]) -> tuple[int, str]:

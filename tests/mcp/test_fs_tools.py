@@ -1,4 +1,6 @@
 import asyncio
+import contextlib
+import fcntl
 import importlib.util
 import os
 import stat
@@ -120,6 +122,115 @@ async def test_concurrent_edits_are_all_kept(workspace: Path) -> None:
             )
         )
     assert (workspace / "a.txt").read_text() == "x" * len(words)
+
+
+# Edits a file in a server process of its own, and stops right before the rename until
+# it is told to go on.
+PAUSED_EDIT = """
+import os
+from toolkit_core.mcp import workspace
+
+replace = os.replace
+
+def paused_replace(*args, **kwargs):
+    print("paused", flush=True)
+    input()
+    replace(*args, **kwargs)
+
+os.replace = paused_replace
+workspace.edit("sub/a.txt", "one", "1")
+"""
+
+# Changes the same file through a workspace that starts at its directory.
+SECOND_CALL = """
+import sys
+from toolkit_core.mcp import workspace
+
+print("started", flush=True)
+getattr(workspace, sys.argv[1])("a.txt", *sys.argv[2:])
+"""
+
+
+def start_process(root: Path, code: str, *arguments: str) -> subprocess.Popen[str]:
+    return subprocess.Popen(
+        [sys.executable, "-c", code, *arguments],
+        env={**os.environ, "TOOLKIT_WORKSPACE_ROOT": str(root)},
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [(("edit", "two", "2"), "1 2"), (("write", "new"), "new")],
+)
+def test_processes_do_not_lose_each_others_changes(
+    workspace: Path, arguments: tuple[str, ...], expected: str
+) -> None:
+    sub = workspace / "sub"
+    sub.mkdir()
+    (sub / "a.txt").write_text("one two")
+    with start_process(workspace, PAUSED_EDIT) as first:
+        try:
+            assert first.stdout is not None
+            assert first.stdout.readline() == "paused\n"
+            with start_process(sub, SECOND_CALL, *arguments) as second:
+                try:
+                    assert second.stdout is not None
+                    assert second.stdout.readline() == "started\n"
+                    # Time to finish, which it must not do before the first one has.
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        second.wait(timeout=1)
+                    _, errors = first.communicate("\n", timeout=30)
+                    assert first.returncode == 0, errors
+                    _, errors = second.communicate(timeout=30)
+                    assert second.returncode == 0, errors
+                finally:
+                    second.kill()
+        finally:
+            first.kill()
+    assert (sub / "a.txt").read_text() == expected
+    assert [entry.name for entry in sub.iterdir()] == ["a.txt"]
+
+
+@pytest.mark.parametrize(("tool", "arguments"), WRITES)
+async def test_writes_do_not_wait_forever_for_another_process(
+    workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool: str,
+    arguments: dict[str, str],
+) -> None:
+    monkeypatch.setattr(workspace_module, "LOCK_SECONDS", 0.05, raising=False)
+    target = workspace / "a.txt"
+    target.write_text("outside")
+    fd = os.open(workspace, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        await refused(tool, workspace, "busy", path="a.txt", **arguments)
+        assert await call("read_file", path="a.txt") == "outside"
+    finally:
+        os.close(fd)
+    await call(tool, path="a.txt", **arguments)
+    assert target.read_text() == "new"
+    assert [entry.name for entry in workspace.iterdir()] == ["a.txt"]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root may write to any directory")
+@pytest.mark.parametrize(("tool", "arguments"), WRITES)
+async def test_read_only_directory_can_be_read_but_not_written(
+    workspace: Path, tool: str, arguments: dict[str, str]
+) -> None:
+    (workspace / "a.txt").write_text("outside")
+    workspace.chmod(0o555)
+    try:
+        assert await call("read_file", path="a.txt") == "outside"
+        await refused(tool, workspace, "Permission denied", path="a.txt", **arguments)
+        assert [entry.name for entry in workspace.iterdir()] == ["a.txt"]
+    finally:
+        workspace.chmod(0o755)
+    assert (workspace / "a.txt").read_text() == "outside"
 
 
 @pytest.mark.parametrize(
