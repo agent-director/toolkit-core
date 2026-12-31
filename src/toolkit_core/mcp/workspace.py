@@ -74,7 +74,12 @@ def open_workspace() -> _Workspace:
             reason = os.strerror(error.errno)
             raise ToolError(f"{ROOT_VARIABLE} cannot be opened: {reason}") from None
         # Compared by identity, because "//" and bind mounts are also "/".
-        if os.path.samestat(os.fstat(fd), os.stat("/")):
+        try:
+            is_root = os.path.samestat(os.fstat(fd), os.stat("/"))
+        except BaseException:
+            os.close(fd)
+            raise
+        if is_root:
             os.close(fd)
             raise ToolError(f"{ROOT_VARIABLE} must not be the filesystem root")
         _workspace = _Workspace(fd, path)
@@ -113,7 +118,7 @@ def read(path: str) -> str:
 def write(path: str, content: str) -> int:
     """Create or replace a file and return its size in bytes."""
     data = _encode(content, "content")
-    with _call(), _parent(path) as (directory, name), _exclusive(directory):
+    with _change(path) as (directory, name):
         try:
             # For writing, although only its status is used: the rename below would
             # replace a read-only file as well.
@@ -121,8 +126,10 @@ def write(path: str, content: str) -> int:
         except FileNotFoundError:
             existing = None
         else:
-            existing = os.fstat(fd)
-            os.close(fd)
+            try:
+                existing = os.fstat(fd)
+            finally:
+                os.close(fd)
             _refuse_hard_link(existing)
         _replace(directory, name, data, existing)
     return len(data)
@@ -134,9 +141,10 @@ def edit(path: str, old_string: str, new_string: str) -> int:
     new = _encode(new_string, "new_string")
     if not old:
         raise ToolError("old_string must not be empty")
-    with _call(), _parent(path) as (directory, name), _exclusive(directory):
+    with _change(path) as (directory, name):
         data, existing = _read(directory, name, os.O_RDWR)
         _refuse_hard_link(existing)
+        _decode(data)  # only to refuse what `read` refuses
         start = data.find(old)
         if start < 0:
             raise ToolError("old_string was not found in the file")
@@ -194,29 +202,52 @@ def _parent(path: str) -> Iterator[tuple[int, str]]:
 
 
 @contextlib.contextmanager
-def _exclusive(directory: int) -> Iterator[None]:
+def _change(path: str) -> Iterator[tuple[int, str]]:
+    """Like `_call` and `_parent`, with the directory locked by `_exclusive`.
+
+    While another process has the directory, this waits outside `_call` and with no
+    descriptor of its own, so that other calls can run. Each attempt walks the path
+    again.
+    """
+    deadline: float | None = None
+    while True:
+        with _call():
+            if deadline is not None and time.monotonic() >= deadline:
+                raise _busy()
+            with _parent(path) as (directory, name), _exclusive(directory) as locked:
+                if locked:
+                    yield directory, name
+                    return
+        now = time.monotonic()
+        if deadline is None:
+            deadline = now + LOCK_SECONDS
+        remaining = deadline - now
+        if remaining <= 0:
+            raise _busy()
+        time.sleep(min(0.01, remaining))
+        if time.monotonic() >= deadline:
+            raise _busy()
+
+
+@contextlib.contextmanager
+def _exclusive(directory: int) -> Iterator[bool]:
     """Keep other server processes from changing files in a directory.
 
-    The lock is on the directory itself: a file's own inode is replaced by every
-    change, and a lock file would show up in the workspace. The kernel drops the lock
-    with the descriptor, also when the process is killed.
+    Yields whether the lock was free; it never waits. The lock is on the directory
+    itself: a file's own inode is replaced by every change, and a lock file would show
+    up in the workspace. The kernel drops the lock with the descriptor, also when the
+    process is killed.
     """
     # Opened again, because the root's descriptor stays open between calls.
     fd = os.open(".", _DIRECTORY, dir_fd=directory)
     try:
-        deadline = time.monotonic() + LOCK_SECONDS
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                # Any process that can read the directory can hold the lock.
-                if time.monotonic() >= deadline:
-                    raise ToolError(
-                        "the directory is busy: another process has locked it; try again"
-                    ) from None
-                time.sleep(0.01)
-        yield
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            locked = False
+        else:
+            locked = True
+        yield locked
     finally:
         os.close(fd)
 
@@ -274,9 +305,12 @@ def _open_file(directory: int, name: str, access: int) -> int:
     if not stat.S_ISREG(status.st_mode):
         raise _not_regular()
     fd = os.open(name, access | _FILE, dir_fd=directory)
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise _not_regular()
+    except BaseException:
         os.close(fd)
-        raise _not_regular()
+        raise
     return fd
 
 
@@ -370,3 +404,8 @@ def _outside() -> ToolError:
 
 def _not_regular() -> ToolError:
     return ToolError("path is not a regular file")
+
+
+def _busy() -> ToolError:
+    # Any process that can read the directory can hold the lock.
+    return ToolError("the directory is busy: another process has locked it; try again")
