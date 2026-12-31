@@ -6,6 +6,9 @@ import os
 import stat
 import subprocess
 import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -97,6 +100,18 @@ async def test_edit_replaces_the_only_match(workspace: Path) -> None:
     assert reply == "Edited the file; it now has 8 bytes."
     assert target.read_bytes() == b"one\r\n2\r\n"
     assert stat.S_IMODE(target.stat().st_mode) == 0o750
+
+
+async def test_edit_refuses_non_utf8(workspace: Path) -> None:
+    target = workspace / "a.bin"
+    target.write_bytes(b"one\xff\xfe")
+    before = target.stat()
+    await refused(
+        "edit_file", workspace, "UTF-8", path="a.bin", old_string="one", new_string="1"
+    )
+    assert target.read_bytes() == b"one\xff\xfe"
+    assert target.stat().st_ino == before.st_ino
+    assert [entry.name for entry in workspace.iterdir()] == ["a.bin"]
 
 
 async def test_new_files_are_not_writable_by_others(workspace: Path) -> None:
@@ -207,6 +222,12 @@ async def test_killed_process_releases_the_directory_lock(
         try:
             assert first.stdout is not None
             assert first.stdout.readline() == "paused\n"
+            fd = os.open(sub, os.O_RDONLY)
+            try:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
             first.kill()
             first.wait(timeout=30)
         finally:
@@ -235,6 +256,224 @@ async def test_writes_do_not_wait_forever_for_another_process(
     await call(tool, path="a.txt", **arguments)
     assert target.read_text() == "new"
     assert [entry.name for entry in workspace.iterdir()] == ["a.txt"]
+
+
+@pytest.mark.parametrize(("tool", "arguments"), WRITES)
+def test_waiting_for_another_process_does_not_hold_up_other_directories(
+    workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool: str,
+    arguments: dict[str, str],
+) -> None:
+    function = getattr(workspace_module, tool.removesuffix("_file"))
+    for name in ["busy", "free"]:
+        (workspace / name).mkdir()
+        (workspace / name / "a.txt").write_text("outside")
+    real_flock = fcntl.flock
+    refusals = threading.Event()
+
+    def flock(fd: int, operation: int) -> None:
+        try:
+            real_flock(fd, operation)
+        except BlockingIOError:
+            refusals.set()
+            raise
+
+    fd = os.open(workspace / "busy", os.O_RDONLY)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            real_flock(fd, fcntl.LOCK_EX)
+            monkeypatch.setattr(fcntl, "flock", flock)
+            waiting = pool.submit(function, "busy/a.txt", **arguments)
+            assert refusals.wait(timeout=5)
+            assert workspace_module.read("free/a.txt") == "outside"
+            function("free/a.txt", **arguments)
+            assert not waiting.done()
+            assert (workspace / "busy" / "a.txt").read_text() == "outside"
+        finally:
+            os.close(fd)
+        waiting.result(timeout=30)
+    for name in ["busy", "free"]:
+        assert (workspace / name / "a.txt").read_text() == "new"
+
+
+def test_multiple_threads_and_another_process_share_the_directory_lock(
+    workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sub = workspace / "sub"
+    sub.mkdir()
+    (sub / "a.txt").write_text("one <0><1><2><3>")
+    free = workspace / "free"
+    free.mkdir()
+    (free / "a.txt").write_text("outside")
+
+    real_flock = fcntl.flock
+    blocked_threads: set[int] = set()
+    all_blocked = threading.Event()
+    guard = threading.Lock()
+
+    def flock(fd: int, operation: int) -> None:
+        try:
+            real_flock(fd, operation)
+        except BlockingIOError:
+            with guard:
+                blocked_threads.add(threading.get_ident())
+                if len(blocked_threads) == 4:
+                    all_blocked.set()
+            raise
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        with start_process(workspace, PAUSED_EDIT) as first:
+            try:
+                assert first.stdout is not None
+                assert first.stdout.readline() == "paused\n"
+                monkeypatch.setattr(fcntl, "flock", flock)
+                futures = [
+                    pool.submit(workspace_module.edit, "sub/a.txt", f"<{i}>", f"[{i}]")
+                    for i in range(4)
+                ]
+                assert all_blocked.wait(timeout=5)
+                # Other directories remain accessible while all 4 threads wait on `sub`.
+                workspace_module.write("free/a.txt", "updated")
+                assert not any(future.done() for future in futures)
+                _, stderr = first.communicate("\n", timeout=30)
+                assert first.returncode == 0, stderr
+            finally:
+                first.kill()
+        for future in futures:
+            future.result(timeout=30)
+    assert (sub / "a.txt").read_text() == "1 [0][1][2][3]"
+    assert (free / "a.txt").read_text() == "updated"
+    assert [entry.name for entry in sub.iterdir()] == ["a.txt"]
+
+
+@pytest.mark.parametrize(("tool", "arguments"), WRITES)
+def test_no_new_attempt_after_the_deadline(
+    workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool: str,
+    arguments: dict[str, str],
+) -> None:
+    """Free the directory while the call sleeps past its deadline."""
+    function = getattr(workspace_module, tool.removesuffix("_file"))
+    monkeypatch.setattr(workspace_module, "LOCK_SECONDS", 0.5)
+    (workspace / "sub").mkdir()
+    target = workspace / "sub" / "a.txt"
+    target.write_text("outside")
+    workspace_module.open_workspace()
+    fd = os.open(target.parent, os.O_RDONLY)
+    before = len(os.listdir("/dev/fd"))
+    real_sleep = time.sleep
+    descriptors = []
+
+    def sleep(_seconds: float) -> None:
+        descriptors.append(len(os.listdir("/dev/fd")))
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        real_sleep(0.6)
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        monkeypatch.setattr(time, "sleep", sleep)
+        with pytest.raises(ToolError, match="busy"):
+            function("sub/a.txt", **arguments)
+    finally:
+        os.close(fd)
+    assert descriptors == [before]  # a waiting call holds none of its own
+    assert target.read_text() == "outside"
+
+
+@pytest.mark.parametrize(("tool", "arguments"), WRITES)
+def test_no_new_attempt_when_deadline_expires_waiting_for_in_process_lock(
+    workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool: str,
+    arguments: dict[str, str],
+) -> None:
+    """Expire the deadline while waiting to re-acquire `_lock` after sleeping."""
+    function = getattr(workspace_module, tool.removesuffix("_file"))
+    monkeypatch.setattr(workspace_module, "LOCK_SECONDS", 0.1)
+    (workspace / "sub").mkdir()
+    target = workspace / "sub" / "a.txt"
+    target.write_text("outside")
+    workspace_module.open_workspace()
+    fd = os.open(target.parent, os.O_RDONLY)
+    in_sleep = threading.Event()
+    lock_held = threading.Event()
+    real_sleep = time.sleep
+    real_parent = workspace_module._parent
+    parent_calls = 0
+
+    def counting_parent(path: str):
+        nonlocal parent_calls
+        parent_calls += 1
+        return real_parent(path)
+
+    def sleep(_seconds: float) -> None:
+        in_sleep.set()
+        assert lock_held.wait(timeout=5)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            monkeypatch.setattr(time, "sleep", sleep)
+            monkeypatch.setattr(workspace_module, "_parent", counting_parent)
+            waiting = pool.submit(function, "sub/a.txt", **arguments)
+            assert in_sleep.wait(timeout=5)
+            with workspace_module._lock:
+                lock_held.set()
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                real_sleep(0.15)
+            with pytest.raises(ToolError, match="busy"):
+                waiting.result(timeout=30)
+        finally:
+            os.close(fd)
+    assert parent_calls == 1
+    assert target.read_text() == "outside"
+
+
+@pytest.mark.parametrize(("tool", "arguments"), WRITES)
+@pytest.mark.parametrize("swapped", ["sub", "secret.txt"])
+def test_path_swapped_while_waiting_for_lock_cannot_escape(
+    workspace: Path,
+    outside: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool: str,
+    arguments: dict[str, str],
+    swapped: str,
+) -> None:
+    """Swap a directory or file to an outside link while a write waits on `flock`."""
+    function = getattr(workspace_module, tool.removesuffix("_file"))
+    sub = workspace / "sub"
+    sub.mkdir()
+    target = sub / "secret.txt"
+    target.write_text("outside")
+    real_flock = fcntl.flock
+    blocked = threading.Event()
+
+    def flock(fd: int, operation: int) -> None:
+        try:
+            real_flock(fd, operation)
+        except BlockingIOError:
+            blocked.set()
+            raise
+
+    fd = os.open(sub, os.O_RDONLY)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            real_flock(fd, fcntl.LOCK_EX)
+            monkeypatch.setattr(fcntl, "flock", flock)
+            waiting = pool.submit(function, "sub/secret.txt", **arguments)
+            assert blocked.wait(timeout=5)
+            victim = sub if swapped == "sub" else target
+            with workspace_module._lock:
+                victim.rename(workspace / "moved")
+                victim.symlink_to(outside if swapped == "sub" else outside / swapped)
+        finally:
+            os.close(fd)
+        with pytest.raises(ToolError, match="outside the workspace"):
+            waiting.result(timeout=30)
+    assert_untouched(outside)
 
 
 @pytest.mark.parametrize(("tool", "arguments"), WRITES)
@@ -558,6 +797,67 @@ def test_calls_leave_no_descriptor_open(
                 function("sub/a.txt", **arguments)
         finally:
             os.close(lock_fd)
+    assert len(os.listdir("/dev/fd")) == before
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments", "failing"),
+    [
+        *((tool, arguments, 1) for tool, arguments in CALLS),
+        ("write_file", {"content": "new"}, 2),
+    ],
+)
+def test_failing_fstat_leaves_no_descriptor_open(
+    workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool: str,
+    arguments: dict[str, str],
+    failing: int,
+) -> None:
+    """Fail the check in `_open_file` (1) or the one `write` makes after it (2)."""
+    function = getattr(workspace_module, tool.removesuffix("_file"))
+    target = workspace / "a.txt"
+    target.write_text("outside")
+    workspace_module.open_workspace()
+    real_fstat = os.fstat
+    calls = []
+
+    def fstat(fd: int) -> os.stat_result:
+        calls.append(fd)
+        if len(calls) == failing:
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_fstat(fd)
+
+    before = len(os.listdir("/dev/fd"))
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fstat", fstat)
+        with pytest.raises(ToolError, match=os.strerror(errno.EIO)):
+            function("a.txt", **arguments)
+    assert len(calls) == failing
+    assert len(os.listdir("/dev/fd")) == before
+    assert target.read_text() == "outside"
+
+
+@pytest.mark.parametrize("failing", ["fstat", "stat"])
+def test_open_workspace_failing_stat_raises_tool_error_without_leaking_fd(
+    workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failing: str,
+) -> None:
+    close_workspace()
+    before = len(os.listdir("/dev/fd"))
+
+    def fail(*_args: object, **_kwargs: object) -> os.stat_result:
+        raise OSError(errno.EIO, os.strerror(errno.EIO), "/secret-path")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, failing, fail)
+        with pytest.raises(ToolError) as caught:
+            workspace_module.open_workspace()
+    assert (
+        str(caught.value)
+        == f"TOOLKIT_WORKSPACE_ROOT cannot be opened: {os.strerror(errno.EIO)}"
+    )
     assert len(os.listdir("/dev/fd")) == before
 
 
