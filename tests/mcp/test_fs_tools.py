@@ -466,8 +466,9 @@ def test_path_swapped_while_waiting_for_lock_cannot_escape(
             waiting = pool.submit(function, "sub/secret.txt", **arguments)
             assert blocked.wait(timeout=5)
             victim = sub if swapped == "sub" else target
-            victim.rename(workspace / "moved")
-            victim.symlink_to(outside if swapped == "sub" else outside / swapped)
+            with workspace_module._lock:
+                victim.rename(workspace / "moved")
+                victim.symlink_to(outside if swapped == "sub" else outside / swapped)
         finally:
             os.close(fd)
         with pytest.raises(ToolError, match="outside the workspace"):
