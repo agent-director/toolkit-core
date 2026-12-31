@@ -70,15 +70,15 @@ def open_workspace() -> _Workspace:
         path = os.path.realpath(configured)
         try:
             fd = _open_root(path)
+            # Compared by identity, because "//" and bind mounts are also "/".
+            try:
+                is_root = os.path.samestat(os.fstat(fd), os.stat("/"))
+            except BaseException:
+                os.close(fd)
+                raise
         except OSError as error:
-            reason = os.strerror(error.errno)
+            reason = os.strerror(error.errno) if error.errno else "input/output error"
             raise ToolError(f"{ROOT_VARIABLE} cannot be opened: {reason}") from None
-        # Compared by identity, because "//" and bind mounts are also "/".
-        try:
-            is_root = os.path.samestat(os.fstat(fd), os.stat("/"))
-        except BaseException:
-            os.close(fd)
-            raise
         if is_root:
             os.close(fd)
             raise ToolError(f"{ROOT_VARIABLE} must not be the filesystem root")

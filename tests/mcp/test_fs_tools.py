@@ -384,6 +384,98 @@ def test_no_new_attempt_after_the_deadline(
 
 
 @pytest.mark.parametrize(("tool", "arguments"), WRITES)
+def test_no_new_attempt_when_deadline_expires_waiting_for_in_process_lock(
+    workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool: str,
+    arguments: dict[str, str],
+) -> None:
+    """Expire the deadline while waiting to re-acquire `_lock` after sleeping."""
+    function = getattr(workspace_module, tool.removesuffix("_file"))
+    monkeypatch.setattr(workspace_module, "LOCK_SECONDS", 0.1)
+    (workspace / "sub").mkdir()
+    target = workspace / "sub" / "a.txt"
+    target.write_text("outside")
+    workspace_module.open_workspace()
+    fd = os.open(target.parent, os.O_RDONLY)
+    in_sleep = threading.Event()
+    lock_held = threading.Event()
+    real_sleep = time.sleep
+    real_parent = workspace_module._parent
+    parent_calls = 0
+
+    def counting_parent(path: str):
+        nonlocal parent_calls
+        parent_calls += 1
+        return real_parent(path)
+
+    def sleep(_seconds: float) -> None:
+        in_sleep.set()
+        assert lock_held.wait(timeout=5)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            monkeypatch.setattr(time, "sleep", sleep)
+            monkeypatch.setattr(workspace_module, "_parent", counting_parent)
+            waiting = pool.submit(function, "sub/a.txt", **arguments)
+            assert in_sleep.wait(timeout=5)
+            with workspace_module._lock:
+                lock_held.set()
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                real_sleep(0.15)
+            with pytest.raises(ToolError, match="busy"):
+                waiting.result(timeout=30)
+        finally:
+            os.close(fd)
+    assert parent_calls == 1
+    assert target.read_text() == "outside"
+
+
+@pytest.mark.parametrize(("tool", "arguments"), WRITES)
+@pytest.mark.parametrize("swapped", ["sub", "secret.txt"])
+def test_path_swapped_while_waiting_for_lock_cannot_escape(
+    workspace: Path,
+    outside: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool: str,
+    arguments: dict[str, str],
+    swapped: str,
+) -> None:
+    """Swap a directory or file to an outside link while a write waits on `flock`."""
+    function = getattr(workspace_module, tool.removesuffix("_file"))
+    sub = workspace / "sub"
+    sub.mkdir()
+    target = sub / "secret.txt"
+    target.write_text("outside")
+    real_flock = fcntl.flock
+    blocked = threading.Event()
+
+    def flock(fd: int, operation: int) -> None:
+        try:
+            real_flock(fd, operation)
+        except BlockingIOError:
+            blocked.set()
+            raise
+
+    fd = os.open(sub, os.O_RDONLY)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            real_flock(fd, fcntl.LOCK_EX)
+            monkeypatch.setattr(fcntl, "flock", flock)
+            waiting = pool.submit(function, "sub/secret.txt", **arguments)
+            assert blocked.wait(timeout=5)
+            victim = sub if swapped == "sub" else target
+            victim.rename(workspace / "moved")
+            victim.symlink_to(outside if swapped == "sub" else outside / swapped)
+        finally:
+            os.close(fd)
+        with pytest.raises(ToolError, match="outside the workspace"):
+            waiting.result(timeout=30)
+    assert_untouched(outside)
+
+
+@pytest.mark.parametrize(("tool", "arguments"), WRITES)
 async def test_writes_fail_cleanly_when_flock_is_unsupported(
     workspace: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -709,7 +801,10 @@ def test_calls_leave_no_descriptor_open(
 
 @pytest.mark.parametrize(
     ("tool", "arguments", "failing"),
-    [(*CALLS[0], 1), (*CALLS[1], 1), (*CALLS[1], 2), (*CALLS[2], 1)],
+    [
+        *((tool, arguments, 1) for tool, arguments in CALLS),
+        ("write_file", {"content": "new"}, 2),
+    ],
 )
 def test_failing_fstat_leaves_no_descriptor_open(
     workspace: Path,
@@ -740,6 +835,29 @@ def test_failing_fstat_leaves_no_descriptor_open(
     assert len(calls) == failing
     assert len(os.listdir("/dev/fd")) == before
     assert target.read_text() == "outside"
+
+
+@pytest.mark.parametrize("failing", ["fstat", "stat"])
+def test_open_workspace_failing_stat_raises_tool_error_without_leaking_fd(
+    workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failing: str,
+) -> None:
+    close_workspace()
+    before = len(os.listdir("/dev/fd"))
+
+    def fail(*_args: object, **_kwargs: object) -> os.stat_result:
+        raise OSError(errno.EIO, os.strerror(errno.EIO), "/secret-path")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, failing, fail)
+        with pytest.raises(ToolError) as caught:
+            workspace_module.open_workspace()
+    assert (
+        str(caught.value)
+        == f"TOOLKIT_WORKSPACE_ROOT cannot be opened: {os.strerror(errno.EIO)}"
+    )
+    assert len(os.listdir("/dev/fd")) == before
 
 
 async def test_root_may_be_a_link(
